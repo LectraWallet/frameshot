@@ -71,10 +71,10 @@ enum ImageEnhancer {
         switch look {
         case .clean: break
         case .harbor:
-            let f = CIFilter.photoEffectCool(); f.inputImage = ci
+            let f = CIFilter.photoEffectProcess(); f.inputImage = ci
             if let out = f.outputImage { ci = out }
         case .dusk:
-            let f = CIFilter.photoEffectWarm(); f.inputImage = ci
+            let f = CIFilter.photoEffectInstant(); f.inputImage = ci
             if let out = f.outputImage { ci = out }
         case .press:
             let f = CIFilter.photoEffectMono(); f.inputImage = ci
