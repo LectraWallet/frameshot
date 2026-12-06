@@ -34,14 +34,14 @@ enum ImageEnhancer {
         return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
     }
 
-    /// Upscales up to 2x (capped at 4K long edge), denoises and sharpens.
+    /// Upscales up to 4x (capped at 4K long edge), denoises, then detail-sharpens.
     static func autoEnhance(_ image: UIImage) -> UIImage {
         let base = normalized(image)
         guard let cg = base.cgImage else { return base }
         var ci = CIImage(cgImage: cg)
         let longEdge = max(ci.extent.width, ci.extent.height)
         if longEdge > 0, longEdge < 4096 {
-            let target = min(longEdge * 2, 4096)
+            let target = min(longEdge * 4, 4096)
             let scaleFilter = CIFilter.lanczosScaleTransform()
             scaleFilter.inputImage = ci
             scaleFilter.scale = Float(target / longEdge)
@@ -50,17 +50,22 @@ enum ImageEnhancer {
         }
         let denoise = CIFilter.noiseReduction()
         denoise.inputImage = ci
-        denoise.noiseLevel = 0.02
-        denoise.sharpness = 0.4
+        denoise.noiseLevel = 0.015
+        denoise.sharpness = 0.5
         if let out = denoise.outputImage { ci = out }
+        let unsharp = CIFilter.unsharpMask()
+        unsharp.inputImage = ci
+        unsharp.radius = 2.5
+        unsharp.intensity = 0.9
+        if let out = unsharp.outputImage { ci = out }
         let sharpen = CIFilter.sharpenLuminance()
         sharpen.inputImage = ci
-        sharpen.sharpness = 0.6
+        sharpen.sharpness = 1.0
         if let out = sharpen.outputImage { ci = out }
         let color = CIFilter.colorControls()
         color.inputImage = ci
-        color.saturation = 1.05
-        color.contrast = 1.03
+        color.contrast = 1.04
+        color.saturation = 1.02
         if let out = color.outputImage { ci = out }
         guard let rendered = context.createCGImage(ci, from: ci.extent) else { return base }
         return UIImage(cgImage: rendered)
@@ -168,7 +173,7 @@ enum ImageEnhancer {
 
 enum Look: String, CaseIterable { case clean = "CLEAN", harbor = "HARBOR", dusk = "DUSK", press = "PRESS", album = "ALBUM" }
 enum FrameStyle: String, CaseIterable { case none = "None", white = "White", black = "Black" }
-enum EditorTab: String, CaseIterable { case looks = "Looks", adjust = "Adjust", effects = "Effects", frames = "Frames" }
+enum EditorTab: String, CaseIterable { case adjust = "Adjust", effects = "Effects", frames = "Frames" }
 enum PhotoStyle: String, CaseIterable { case standard = "STANDARD", amber = "AMBER", cool = "COOL", vivid = "VIVID", mono = "MONO" }
 enum AspectChoice: String, CaseIterable {
     case threeFour = "3:4", fourThree = "4:3", square = "1:1", nineSixteen = "9:16"
@@ -185,7 +190,7 @@ enum FlashChoice: String, CaseIterable { case off = "Off", on = "On", auto = "Au
 
 // MARK: - Camera engine
 
-final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
+final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureFileOutputRecordingDelegate {
     @Published var subjectBox: CGRect? = nil
     @Published var subjectLabel: String = "subject"
     @Published var guidance: String = "Point at a subject."
@@ -209,6 +214,11 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     @Published var resolutionMP: Int = 24
     @Published var focusPoint: CGPoint? = nil
     @Published var rollDegrees: Double = 0
+    @Published var videoMode: Bool = false
+    @Published var isRecording: Bool = false
+    @Published var recordingSeconds: Int = 0
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private var recordTimer: Timer? = nil
     private let motion = CMMotionManager()
 
     let session = AVCaptureSession()
@@ -218,6 +228,12 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private var device: AVCaptureDevice?
     private var lastAnalysis = Date.distantPast
     private var smoothedBox: CGRect? = nil
+    private var switchCandidate: CGRect? = nil
+    private var switchCount: Int = 0
+    private var pendingLabel: String = ""
+    private var pendingLabelCount: Int = 0
+    private var cycle: Int = 0
+    private var missCount: Int = 0
     private var requestedZoom: Double = 1
     private var appliedZoom: Double = 1
 
@@ -273,6 +289,9 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             }
             if self.session.canAddOutput(self.photoOutput) {
                 self.session.addOutput(self.photoOutput)
+            }
+            if self.session.canAddOutput(self.movieOutput) {
+                self.session.addOutput(self.movieOutput)
             }
             let videoOutput = AVCaptureVideoDataOutput()
             videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
@@ -353,7 +372,38 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
     }
 
+    func toggleRecording() {
+        if isRecording {
+            movieOutput.stopRecording()
+            return
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        movieOutput.startRecording(to: url, recordingDelegate: self)
+        isRecording = true
+        recordingSeconds = 0
+        recordTimer?.invalidate()
+        recordTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.recordingSeconds += 1
+        }
+    }
+
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
+        DispatchQueue.main.async { [weak self] in
+            self?.isRecording = false
+            self?.recordTimer?.invalidate()
+            self?.recordTimer = nil
+        }
+        guard error == nil else { return }
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else { return }
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: outputFileURL)
+            } completionHandler: nil
+        }
+    }
+
     func capture() {
+        if videoMode { toggleRecording(); return }
         if timerSeconds > 0, countdown == 0 {
             countdown = timerSeconds
             tickCountdown()
@@ -426,61 +476,107 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let now = Date()
-        guard now.timeIntervalSince(lastAnalysis) > 0.1,
+        guard now.timeIntervalSince(lastAnalysis) > 0.06,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastAnalysis = now
+        cycle += 1
+        // Downscale for speed: Vision runs far faster on a small frame.
+        let full = CIImage(cvPixelBuffer: pixelBuffer)
+        let scale = 384 / max(full.extent.width, 1)
+        let small = full.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let faces = VNDetectFaceRectanglesRequest()
-        let humans = VNDetectHumanRectanglesRequest()
-        let animals = VNRecognizeAnimalsRequest()
         let objects = VNGenerateObjectnessBasedSaliencyImageRequest()
+        var requests: [VNRequest] = [faces, objects]
         let classify = VNClassifyImageRequest()
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
+        let animals = VNRecognizeAnimalsRequest()
+        let humans = VNDetectHumanRectanglesRequest()
+        if cycle % 3 == 0 { requests += [classify, animals, humans] }
+        let handler = VNImageRequestHandler(ciImage: small, orientation: .right, options: [:])
         do {
-            try handler.perform([faces, humans, animals, objects, classify])
+            try handler.perform(requests)
         } catch {
             return
         }
         func flip(_ b: CGRect) -> CGRect { CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height) }
-        var box: CGRect? = nil
-        var label = "subject"
+        func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
+            let inter = a.intersection(b)
+            guard !inter.isNull else { return 0 }
+            let union = a.width * a.height + b.width * b.height - inter.width * inter.height
+            return union > 0 ? (inter.width * inter.height) / union : 0
+        }
+        var candidate: CGRect? = nil
+        var label = subjectLabel
         if let face = faces.results?.first {
-            box = flip(face.boundingBox)
+            candidate = flip(face.boundingBox)
             label = "person"
-        } else if let human = humans.results?.first {
-            box = flip(human.boundingBox)
+        } else if cycle % 3 == 0, let human = humans.results?.first {
+            candidate = flip(human.boundingBox)
             label = "person"
-        } else if let animal = animals.results?.first, let top = animal.labels.first {
-            box = flip(animal.boundingBox)
+        } else if cycle % 3 == 0, let animal = animals.results?.first, let top = animal.labels.first {
+            candidate = flip(animal.boundingBox)
             label = top.identifier.lowercased()
         } else if let salient = objects.results?.first, let object = salient.salientObjects?.first {
-            box = flip(object.boundingBox)
+            candidate = flip(object.boundingBox)
         }
-        if label == "subject", let top = classify.results?.first(where: { $0.confidence > 0.05 }) {
-            label = top.identifier.replacingOccurrences(of: "_", with: " ").lowercased()
-        }
-        if let detected = box {
-            if let prev = smoothedBox {
-                let f: CGFloat = 0.4
-                box = CGRect(
-                    x: prev.minX + (detected.minX - prev.minX) * f,
-                    y: prev.minY + (detected.minY - prev.minY) * f,
-                    width: prev.width + (detected.width - prev.width) * f,
-                    height: prev.height + (detected.height - prev.height) * f)
+        if cycle % 3 == 0, label == subjectLabel || label == "subject" {
+            if let top = classify.results?.first(where: { $0.confidence > 0.08 }) {
+                label = top.identifier.replacingOccurrences(of: "_", with: " ").lowercased()
             }
-            smoothedBox = box
-        } else {
-            smoothedBox = nil
         }
-        let finalBox = box
-        let finalLabel = label
+        // Label hysteresis: only switch after 3 agreeing reads.
+        if label != subjectLabel {
+            if label == pendingLabel { pendingLabelCount += 1 } else { pendingLabel = label; pendingLabelCount = 1 }
+            if pendingLabelCount < 3 { label = subjectLabel }
+        } else {
+            pendingLabelCount = 0
+        }
+        // Box stabilization: lock on, ignore jitter, require persistence to switch.
+        var finalBox: CGRect? = smoothedBox
+        if let cand = candidate {
+            missCount = 0
+            if let current = smoothedBox {
+                if iou(cand, current) > 0.25 {
+                    switchCount = 0
+                    let f: CGFloat = 0.3
+                    let moved = CGRect(
+                        x: current.minX + (cand.minX - current.minX) * f,
+                        y: current.minY + (cand.minY - current.minY) * f,
+                        width: current.width + (cand.width - current.width) * f,
+                        height: current.height + (cand.height - current.height) * f)
+                    let dead: CGFloat = 0.008
+                    if abs(moved.minX - current.minX) > dead || abs(moved.minY - current.minY) > dead ||
+                       abs(moved.width - current.width) > dead || abs(moved.height - current.height) > dead {
+                        finalBox = moved
+                    }
+                } else {
+                    if let sc = switchCandidate, iou(cand, sc) > 0.3 { switchCount += 1 } else { switchCandidate = cand; switchCount = 1 }
+                    if switchCount >= 3 {
+                        finalBox = cand
+                        switchCount = 0
+                        switchCandidate = nil
+                    }
+                }
+            } else {
+                finalBox = cand
+            }
+            smoothedBox = finalBox
+        } else {
+            missCount += 1
+            if missCount > 8 {
+                smoothedBox = nil
+                finalBox = nil
+            }
+        }
+        let publishBox = finalBox
+        let publishLabel = label
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.subjectBox = finalBox
-            self.subjectLabel = finalLabel
-            self.updateGuidance(box: finalBox)
+            self.subjectBox = publishBox
+            self.subjectLabel = publishLabel
+            self.updateGuidance(box: publishBox)
         }
-        if let finalBox {
-            let center = CGPoint(x: finalBox.midX, y: finalBox.midY)
+        if let publishBox {
+            let center = CGPoint(x: publishBox.midX, y: publishBox.midY)
             let devicePoint = CGPoint(x: center.y, y: 1 - center.x)
             sessionQueue.async { [weak self] in
                 guard let self, let device = self.device else { return }
@@ -549,6 +645,7 @@ struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @State private var showControls = false
     @State private var showStyles = false
+    @State private var pinchBaseZoom: Double = 1
     private let zoomPresets: [Double] = [0.5, 1, 2, 4.5, 9, 20]
 
     var body: some View {
@@ -582,13 +679,13 @@ struct ContentView: View {
         VStack(spacing: 14) {
             HStack {
                 Text(camera.aspect.rawValue).font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Color.white.opacity(0.15)).foregroundColor(.white).clipShape(Capsule())
+                    .background(.ultraThinMaterial).foregroundColor(.white).clipShape(Capsule())
                 Spacer()
                 Button {
                     showControls = true
                 } label: {
                     Image(systemName: "chevron.up").font(.caption.bold()).foregroundColor(.white)
-                        .padding(8).background(Color.white.opacity(0.15)).clipShape(Circle())
+                        .padding(8).background(.ultraThinMaterial).clipShape(Circle())
                 }
                 Text("3/3").font(.caption.bold()).foregroundColor(.white.opacity(0.7))
             }
@@ -603,7 +700,10 @@ struct ContentView: View {
                     Text("Ready ✓").font(.subheadline.bold()).foregroundColor(.green)
                 }
             }
-            .frame(height: 22)
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(.ultraThinMaterial)
+            .clipShape(Capsule())
+            .overlay { Capsule().stroke(Color.white.opacity(0.25), lineWidth: 1) }
 
             HStack(spacing: 18) {
                 ForEach(zoomPresets, id: \.self) { preset in
@@ -617,26 +717,49 @@ struct ContentView: View {
                 }
             }
 
+            HStack(spacing: 24) {
+                Button("PHOTO") { camera.videoMode = false }
+                    .font(.caption.bold())
+                    .foregroundColor(camera.videoMode ? .white.opacity(0.6) : .yellow)
+                Button("VIDEO") { camera.videoMode = true }
+                    .font(.caption.bold())
+                    .foregroundColor(camera.videoMode ? .yellow : .white.opacity(0.6))
+            }
+            .padding(.horizontal, 16).padding(.vertical, 7)
+            .background(.ultraThinMaterial)
+            .clipShape(Capsule())
+
+            if camera.isRecording {
+                Text(String(format: "%d:%02d", camera.recordingSeconds / 60, camera.recordingSeconds % 60))
+                    .font(.subheadline.bold()).foregroundColor(.red)
+            }
+
             Button {
                 camera.capture()
             } label: {
                 ZStack {
                     Circle().stroke(Color.white, lineWidth: 4).frame(width: 74, height: 74)
-                    Circle().fill(Color.white).frame(width: 60, height: 60)
+                    if camera.videoMode {
+                        RoundedRectangle(cornerRadius: camera.isRecording ? 8 : 30)
+                            .fill(Color.red)
+                            .frame(width: camera.isRecording ? 30 : 56, height: camera.isRecording ? 30 : 56)
+                    } else {
+                        Circle().fill(Color.white).frame(width: 60, height: 60)
+                    }
                 }
             }
-            .disabled(camera.isProcessing)
+            .disabled(camera.isProcessing && !camera.videoMode)
             .padding(.bottom, 10)
         }
         .sheet(isPresented: $showControls) {
             ControlPanel(camera: camera) { showControls = false; showStyles = true }
                 .presentationDetents([.height(430)])
-                .presentationBackground(Color.black.opacity(0.92))
+                .presentationBackground(.ultraThinMaterial)
         }
         .sheet(isPresented: $showStyles) {
             StylesView(camera: camera)
                 .presentationDetents([.height(320)])
-                .presentationBackground(Color.black.opacity(0.92))
+                .presentationBackground(.ultraThinMaterial)
         }
         .overlay {
             if camera.countdown > 0 {
@@ -670,6 +793,7 @@ struct ContentView: View {
                             .stroke(Color.yellow, lineWidth: 2)
                             .frame(width: rect.width, height: rect.height)
                             .position(x: rect.midX, y: rect.midY)
+                            .animation(.easeOut(duration: 0.15), value: rect)
                         Text(camera.subjectLabel)
                             .font(.caption2.bold())
                             .padding(.horizontal, 7).padding(.vertical, 3)
@@ -690,6 +814,11 @@ struct ContentView: View {
                         let point = CGPoint(x: value.location.x / geo.size.width, y: value.location.y / geo.size.height)
                         camera.focus(atViewPoint: point)
                     })
+                    .simultaneousGesture(MagnificationGesture()
+                        .onChanged { value in
+                            camera.setZoom(min(20, max(0.5, pinchBaseZoom * value)))
+                        }
+                        .onEnded { _ in pinchBaseZoom = camera.zoom })
                 if let fp = camera.focusPoint {
                     Image(systemName: "plus").font(.title2.bold()).foregroundColor(.yellow)
                         .position(x: fp.x * geo.size.width, y: fp.y * geo.size.height)
@@ -751,8 +880,7 @@ struct ContentView: View {
 struct EditorView: View {
     let image: UIImage
     let onDelete: () -> Void
-    @State private var tab: EditorTab = .looks
-    @State private var look: Look = .dusk
+    @State private var tab: EditorTab = .adjust
     @State private var frame: FrameStyle = .none
     @State private var brightness: Double = 0
     @State private var contrast: Double = 1
@@ -787,7 +915,6 @@ struct EditorView: View {
             .padding(.bottom, 10)
         }
         .onAppear { refresh() }
-        .onChange(of: look) { _ in refresh() }
         .onChange(of: frame) { _ in refresh() }
         .onChange(of: brightness) { _ in refresh() }
         .onChange(of: contrast) { _ in refresh() }
@@ -797,17 +924,6 @@ struct EditorView: View {
     @ViewBuilder
     private var tabContent: some View {
         switch tab {
-        case .looks:
-            HStack(spacing: 12) {
-                ForEach(Look.allCases, id: \.self) { item in
-                    Button(item.rawValue) { look = item }
-                        .font(.caption.bold())
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .background(look == item ? Color.yellow : Color.white.opacity(0.15))
-                        .foregroundColor(look == item ? .black : .white)
-                        .clipShape(Capsule())
-                }
-            }
         case .adjust:
             VStack(spacing: 8) {
                 sliderRow("Brightness", value: $brightness, range: -0.3...0.3)
@@ -817,8 +933,8 @@ struct EditorView: View {
             .padding(.horizontal, 24)
         case .effects:
             VStack(spacing: 8) {
-                Text("Auto AI Upscale applied").font(.subheadline.bold()).foregroundColor(.green)
-                Text("Sharpened and upscaled up to 4K on capture.").font(.caption).foregroundColor(.white.opacity(0.7))
+                Text("AI Upscale applied").font(.subheadline.bold()).foregroundColor(.green)
+                Text("Upscaled up to 4K with detail sharpening.").font(.caption).foregroundColor(.white.opacity(0.7))
                 Button("Re-enhance") {
                     processed = ImageEnhancer.autoEnhance(processed ?? image)
                 }
@@ -847,10 +963,10 @@ struct EditorView: View {
 
     private func refresh() {
         let base = image
-        let l = look, f = frame
+        let f = frame
         let b = Float(brightness), c = Float(contrast), s = Float(saturation)
         DispatchQueue.global(qos: .userInitiated).async {
-            let styled = ImageEnhancer.applyLook(base, look: l, brightness: b, contrast: c, saturation: s)
+            let styled = ImageEnhancer.applyLook(base, look: .clean, brightness: b, contrast: c, saturation: s)
             let framed = ImageEnhancer.applyFrame(styled, frame: f)
             DispatchQueue.main.async { processed = framed }
         }
