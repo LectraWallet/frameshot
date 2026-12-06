@@ -396,9 +396,9 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         guard error == nil else { return }
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else { return }
-            PHPhotoLibrary.shared().performChanges {
+            PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: outputFileURL)
-            } completionHandler: nil
+            }, completionHandler: nil)
         }
     }
 
