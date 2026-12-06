@@ -4,6 +4,7 @@ import Vision
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Photos
+import CoreMotion
 import UIKit
 
 // MARK: - Image enhancement (auto AI-style upscale + cleanup)
@@ -207,6 +208,8 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     @Published var nightMode: Bool = true
     @Published var resolutionMP: Int = 24
     @Published var focusPoint: CGPoint? = nil
+    @Published var rollDegrees: Double = 0
+    private let motion = CMMotionManager()
 
     let session = AVCaptureSession()
     private let photoOutput = AVCapturePhotoOutput()
@@ -219,6 +222,13 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private var appliedZoom: Double = 1
 
     func start() {
+        if motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive {
+            motion.deviceMotionUpdateInterval = 0.05
+            motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+                guard let g = data?.gravity else { return }
+                self?.rollDegrees = atan2(g.x, g.y) * 180 / .pi
+            }
+        }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             configure()
@@ -650,6 +660,7 @@ struct ContentView: View {
         ZStack {
             CameraPreview(session: camera.session)
             gridOverlay
+            centerGuides
             if let box = camera.subjectBox {
                 GeometryReader { geo in
                     let w = geo.size.width, h = geo.size.height
@@ -683,6 +694,40 @@ struct ContentView: View {
                     Image(systemName: "plus").font(.title2.bold()).foregroundColor(.yellow)
                         .position(x: fp.x * geo.size.width, y: fp.y * geo.size.height)
                 }
+            }
+        }
+    }
+
+    private var centerGuides: some View {
+        GeometryReader { geo in
+            let w = geo.size.width, h = geo.size.height
+            let box = camera.subjectBox
+            let xAligned = box.map { abs($0.midX - 0.5) < 0.03 } ?? false
+            let yAligned = box.map { abs($0.midY - 0.5) < 0.03 } ?? false
+            let level = abs(camera.rollDegrees) < 1.5 || abs(abs(camera.rollDegrees) - 180) < 1.5
+            ZStack {
+                Path { path in
+                    path.move(to: CGPoint(x: w / 2, y: 0))
+                    path.addLine(to: CGPoint(x: w / 2, y: h))
+                }
+                .stroke(xAligned ? Color.green : Color.white.opacity(0.5), style: StrokeStyle(lineWidth: xAligned ? 2 : 1, dash: xAligned ? [] : [6, 6]))
+                Path { path in
+                    path.move(to: CGPoint(x: 0, y: h / 2))
+                    path.addLine(to: CGPoint(x: w, y: h / 2))
+                }
+                .stroke(yAligned ? Color.green : Color.white.opacity(0.5), style: StrokeStyle(lineWidth: yAligned ? 2 : 1, dash: yAligned ? [] : [6, 6]))
+                if let box, !camera.isReady {
+                    Path { path in
+                        path.move(to: CGPoint(x: box.midX * w, y: box.midY * h))
+                        path.addLine(to: CGPoint(x: w / 2, y: h / 2))
+                    }
+                    .stroke(Color.yellow, style: StrokeStyle(lineWidth: 2, dash: [4, 4]))
+                }
+                Rectangle()
+                    .fill(level ? Color.green : Color.white.opacity(0.8))
+                    .frame(width: 120, height: 2)
+                    .rotationEffect(.degrees(camera.rollDegrees))
+                    .position(x: w / 2, y: h / 2)
             }
         }
     }
