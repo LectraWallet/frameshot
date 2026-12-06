@@ -65,6 +65,64 @@ enum ImageEnhancer {
         return UIImage(cgImage: rendered)
     }
 
+    static func cropToAspect(_ image: UIImage, ratio: CGFloat) -> UIImage {
+        guard let cg = image.cgImage, ratio > 0 else { return image }
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        let current = w / h
+        var rect = CGRect(x: 0, y: 0, width: w, height: h)
+        if current > ratio {
+            let nw = h * ratio
+            rect = CGRect(x: (w - nw) / 2, y: 0, width: nw, height: h)
+        } else {
+            let nh = w / ratio
+            rect = CGRect(x: 0, y: (h - nh) / 2, width: w, height: nh)
+        }
+        guard let cropped = cg.cropping(to: rect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+    }
+
+    static func applyStyle(_ image: UIImage, style: PhotoStyle, tone: Double, color: Double, palette: Double) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        var ci = CIImage(cgImage: cg)
+        let intensity = Float(min(100, max(0, palette))) / 100
+        switch style {
+        case .standard:
+            break
+        case .amber:
+            let t = CIFilter.temperatureAndTint()
+            t.inputImage = ci
+            t.neutral = CIVector(x: 6500, y: 0)
+            t.targetNeutral = CIVector(x: 6500 - CGFloat(1200 * intensity), y: 0)
+            if let out = t.outputImage { ci = out }
+        case .cool:
+            let t = CIFilter.temperatureAndTint()
+            t.inputImage = ci
+            t.neutral = CIVector(x: 6500, y: 0)
+            t.targetNeutral = CIVector(x: 6500 + CGFloat(1200 * intensity), y: 0)
+            if let out = t.outputImage { ci = out }
+        case .vivid:
+            let v = CIFilter.vibrance()
+            v.inputImage = ci
+            v.amount = 0.6 * intensity
+            if let out = v.outputImage { ci = out }
+        case .mono:
+            let f = CIFilter.photoEffectMono()
+            f.inputImage = ci
+            if let out = f.outputImage { ci = out }
+        }
+        let ev = CIFilter.exposureAdjust()
+        ev.inputImage = ci
+        ev.ev = Float((tone - 50) / 50) * 0.5
+        if let out = ev.outputImage { ci = out }
+        let cc = CIFilter.colorControls()
+        cc.inputImage = ci
+        cc.saturation = 1 + Float((color - 50) / 50) * 0.5
+        cc.contrast = 1 + Float((tone - 50) / 50) * 0.15
+        if let out = cc.outputImage { ci = out }
+        guard let rendered = context.createCGImage(ci, from: ci.extent) else { return image }
+        return UIImage(cgImage: rendered)
+    }
+
     static func applyLook(_ image: UIImage, look: Look, brightness: Float, contrast: Float, saturation: Float) -> UIImage {
         guard let cg = image.cgImage else { return image }
         var ci = CIImage(cgImage: cg)
@@ -110,6 +168,19 @@ enum ImageEnhancer {
 enum Look: String, CaseIterable { case clean = "CLEAN", harbor = "HARBOR", dusk = "DUSK", press = "PRESS", album = "ALBUM" }
 enum FrameStyle: String, CaseIterable { case none = "None", white = "White", black = "Black" }
 enum EditorTab: String, CaseIterable { case looks = "Looks", adjust = "Adjust", effects = "Effects", frames = "Frames" }
+enum PhotoStyle: String, CaseIterable { case standard = "STANDARD", amber = "AMBER", cool = "COOL", vivid = "VIVID", mono = "MONO" }
+enum AspectChoice: String, CaseIterable {
+    case threeFour = "3:4", fourThree = "4:3", square = "1:1", nineSixteen = "9:16"
+    var ratio: CGFloat {
+        switch self {
+        case .threeFour: return 3.0 / 4.0
+        case .fourThree: return 4.0 / 3.0
+        case .square: return 1
+        case .nineSixteen: return 9.0 / 16.0
+        }
+    }
+}
+enum FlashChoice: String, CaseIterable { case off = "Off", on = "On", auto = "Auto" }
 
 // MARK: - Camera engine
 
@@ -122,6 +193,20 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     @Published var isProcessing: Bool = false
     @Published var permissionDenied: Bool = false
     @Published var zoom: Double = 1
+    @Published var flash: FlashChoice = .off
+    @Published var livePhoto: Bool = false
+    @Published var aspect: AspectChoice = .threeFour
+    @Published var timerSeconds: Int = 0
+    @Published var countdown: Int = 0
+    @Published var exposureBias: Float = 0
+    @Published var style: PhotoStyle = .standard
+    @Published var tone: Double = 20
+    @Published var colorAmount: Double = 20
+    @Published var palette: Double = 100
+    @Published var depthEnabled: Bool = false
+    @Published var nightMode: Bool = true
+    @Published var resolutionMP: Int = 24
+    @Published var focusPoint: CGPoint? = nil
 
     let session = AVCaptureSession()
     private let photoOutput = AVCapturePhotoOutput()
@@ -129,6 +214,7 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private let analysisQueue = DispatchQueue(label: "frameshot.analysis")
     private var device: AVCaptureDevice?
     private var lastAnalysis = Date.distantPast
+    private var smoothedBox: CGRect? = nil
     private var requestedZoom: Double = 1
     private var appliedZoom: Double = 1
 
@@ -166,11 +252,20 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                self.session.canAddInput(input) {
                 self.session.addInput(input)
                 self.device = cam
+                do {
+                    try cam.lockForConfiguration()
+                    if cam.isFocusModeSupported(.continuousAutoFocus) { cam.focusMode = .continuousAutoFocus }
+                    if cam.isExposureModeSupported(.continuousAutoExposure) { cam.exposureMode = .continuousAutoExposure }
+                    if cam.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { cam.whiteBalanceMode = .continuousAutoWhiteBalance }
+                    if cam.isLowLightBoostSupported { cam.automaticallyEnablesLowLightBoostWhenAvailable = self.nightMode }
+                    cam.unlockForConfiguration()
+                } catch {}
             }
             if self.session.canAddOutput(self.photoOutput) {
                 self.session.addOutput(self.photoOutput)
             }
             let videoOutput = AVCaptureVideoDataOutput()
+            videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
             videoOutput.alwaysDiscardsLateVideoFrames = true
             videoOutput.setSampleBufferDelegate(self, queue: self.analysisQueue)
             if self.session.canAddOutput(videoOutput) {
@@ -203,10 +298,98 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
     }
 
+    func applyExposure() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.device else { return }
+            do {
+                try device.lockForConfiguration()
+                device.setExposureTargetBias(self.exposureBias, completionHandler: nil)
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    func applyNightMode() {
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.device, device.isLowLightBoostSupported else { return }
+            do {
+                try device.lockForConfiguration()
+                device.automaticallyEnablesLowLightBoostWhenAvailable = self.nightMode
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    func focus(atViewPoint point: CGPoint) {
+        focusPoint = point
+        let devicePoint = CGPoint(x: point.y, y: 1 - point.x)
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.device else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = devicePoint
+                    if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = devicePoint
+                    if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+                }
+                device.unlockForConfiguration()
+            } catch {}
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            if self?.focusPoint == point { self?.focusPoint = nil }
+        }
+    }
+
     func capture() {
+        if timerSeconds > 0, countdown == 0 {
+            countdown = timerSeconds
+            tickCountdown()
+            return
+        }
+        performCapture()
+    }
+
+    private func tickCountdown() {
+        if countdown <= 0 { performCapture(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self else { return }
+            self.countdown -= 1
+            if self.countdown <= 0 { self.performCapture() } else { self.tickCountdown() }
+        }
+    }
+
+    private func performCapture() {
         guard !isProcessing else { return }
         isProcessing = true
         let settings = AVCapturePhotoSettings()
+        if let device, device.hasFlash {
+            switch flash {
+            case .off: settings.flashMode = .off
+            case .on: settings.flashMode = .on
+            case .auto: settings.flashMode = .auto
+            }
+        }
+        if photoOutput.isLivePhotoCaptureSupported {
+            photoOutput.isLivePhotoCaptureEnabled = livePhoto
+            if livePhoto {
+                settings.livePhotoMovieFileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+            }
+        }
+        if photoOutput.isDepthDataDeliverySupported {
+            photoOutput.isDepthDataDeliveryEnabled = depthEnabled
+            settings.isDepthDataDeliveryEnabled = depthEnabled
+        }
+        if let device {
+            let dims = device.activeFormat.supportedMaxPhotoDimensions
+            if !dims.isEmpty {
+                let target = Double(resolutionMP) * 1_000_000
+                let best = dims.min { abs(Double($0.width) * Double($0.height) - target) < abs(Double($1.width) * Double($1.height) - target) }
+                if let best { photoOutput.maxPhotoDimensions = best }
+            }
+        }
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
@@ -222,7 +405,8 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             if requested > applied, applied > 0 {
                 working = ImageEnhancer.centerCrop(working, keepFraction: CGFloat(applied / requested))
             }
-            let enhanced = ImageEnhancer.autoEnhance(working)
+            let cropped = ImageEnhancer.cropToAspect(working, ratio: self?.aspect.ratio ?? 0.75)
+            let enhanced = ImageEnhancer.applyStyle(ImageEnhancer.autoEnhance(cropped), style: self?.style ?? .standard, tone: self?.tone ?? 20, color: self?.colorAmount ?? 20, palette: self?.palette ?? 100)
             DispatchQueue.main.async {
                 self?.captured = enhanced
                 self?.isProcessing = false
@@ -232,25 +416,50 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let now = Date()
-        guard now.timeIntervalSince(lastAnalysis) > 0.35,
+        guard now.timeIntervalSince(lastAnalysis) > 0.1,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastAnalysis = now
-        let saliency = VNGenerateAttentionBasedSaliencyImageRequest()
+        let faces = VNDetectFaceRectanglesRequest()
+        let humans = VNDetectHumanRectanglesRequest()
+        let animals = VNRecognizeAnimalsRequest()
+        let objects = VNGenerateObjectnessBasedSaliencyImageRequest()
         let classify = VNClassifyImageRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
         do {
-            try handler.perform([saliency, classify])
+            try handler.perform([faces, humans, animals, objects, classify])
         } catch {
             return
         }
+        func flip(_ b: CGRect) -> CGRect { CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height) }
         var box: CGRect? = nil
-        if let result = saliency.results?.first, let object = result.salientObjects?.first {
-            let b = object.boundingBox
-            box = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
-        }
         var label = "subject"
-        if let top = classify.results?.first, top.confidence > 0.15 {
+        if let face = faces.results?.first {
+            box = flip(face.boundingBox)
+            label = "person"
+        } else if let human = humans.results?.first {
+            box = flip(human.boundingBox)
+            label = "person"
+        } else if let animal = animals.results?.first, let top = animal.labels.first {
+            box = flip(animal.boundingBox)
+            label = top.identifier.lowercased()
+        } else if let salient = objects.results?.first, let object = salient.salientObjects?.first {
+            box = flip(object.boundingBox)
+        }
+        if label == "subject", let top = classify.results?.first(where: { $0.confidence > 0.05 }) {
             label = top.identifier.replacingOccurrences(of: "_", with: " ").lowercased()
+        }
+        if let detected = box {
+            if let prev = smoothedBox {
+                let f: CGFloat = 0.4
+                box = CGRect(
+                    x: prev.minX + (detected.minX - prev.minX) * f,
+                    y: prev.minY + (detected.minY - prev.minY) * f,
+                    width: prev.width + (detected.width - prev.width) * f,
+                    height: prev.height + (detected.height - prev.height) * f)
+            }
+            smoothedBox = box
+        } else {
+            smoothedBox = nil
         }
         let finalBox = box
         let finalLabel = label
@@ -259,6 +468,19 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             self.subjectBox = finalBox
             self.subjectLabel = finalLabel
             self.updateGuidance(box: finalBox)
+        }
+        if let finalBox {
+            let center = CGPoint(x: finalBox.midX, y: finalBox.midY)
+            let devicePoint = CGPoint(x: center.y, y: 1 - center.x)
+            sessionQueue.async { [weak self] in
+                guard let self, let device = self.device else { return }
+                do {
+                    try device.lockForConfiguration()
+                    if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = devicePoint }
+                    if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = devicePoint }
+                    device.unlockForConfiguration()
+                } catch {}
+            }
         }
     }
 
@@ -270,16 +492,16 @@ final class CameraManager: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
         let area = box.width * box.height
         if area < 0.04 {
-            guidance = "Move closer or zoom in."
+            guidance = "Move closer to the \(subjectLabel)."
             isReady = false
         } else if abs(box.midX - 0.5) > 0.18 {
-            guidance = box.midX < 0.5 ? "Shift right to center it." : "Shift left to center it."
+            guidance = box.midX < 0.5 ? "Shift right to center the \(subjectLabel)." : "Shift left to center the \(subjectLabel)."
             isReady = false
         } else if abs(box.midY - 0.5) > 0.22 {
             guidance = box.midY < 0.5 ? "Tilt down a little." : "Tilt up a little."
             isReady = false
         } else {
-            guidance = "Capture it."
+            guidance = "Capture the \(subjectLabel)."
             isReady = true
         }
     }
@@ -315,6 +537,8 @@ struct CameraPreview: UIViewRepresentable {
 
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
+    @State private var showControls = false
+    @State private var showStyles = false
     private let zoomPresets: [Double] = [0.5, 1, 2, 4.5, 9, 20]
 
     var body: some View {
@@ -347,9 +571,15 @@ struct ContentView: View {
     private var cameraScreen: some View {
         VStack(spacing: 14) {
             HStack {
-                Text("3:4").font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
+                Text(camera.aspect.rawValue).font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
                     .background(Color.white.opacity(0.15)).foregroundColor(.white).clipShape(Capsule())
                 Spacer()
+                Button {
+                    showControls = true
+                } label: {
+                    Image(systemName: "chevron.up").font(.caption.bold()).foregroundColor(.white)
+                        .padding(8).background(Color.white.opacity(0.15)).clipShape(Circle())
+                }
                 Text("3/3").font(.caption.bold()).foregroundColor(.white.opacity(0.7))
             }
             .padding(.horizontal, 16)
@@ -388,6 +618,21 @@ struct ContentView: View {
             .disabled(camera.isProcessing)
             .padding(.bottom, 10)
         }
+        .sheet(isPresented: $showControls) {
+            ControlPanel(camera: camera) { showControls = false; showStyles = true }
+                .presentationDetents([.height(430)])
+                .presentationBackground(Color.black.opacity(0.92))
+        }
+        .sheet(isPresented: $showStyles) {
+            StylesView(camera: camera)
+                .presentationDetents([.height(320)])
+                .presentationBackground(Color.black.opacity(0.92))
+        }
+        .overlay {
+            if camera.countdown > 0 {
+                Text("\(camera.countdown)").font(.system(size: 90, weight: .bold)).foregroundColor(.white)
+            }
+        }
         .overlay {
             if camera.isProcessing {
                 VStack(spacing: 10) {
@@ -424,8 +669,22 @@ struct ContentView: View {
                 }
             }
         }
-        .aspectRatio(3 / 4, contentMode: .fit)
+        .aspectRatio(camera.aspect.ratio, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay {
+            GeometryReader { geo in
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(SpatialTapGesture().onEnded { value in
+                        let point = CGPoint(x: value.location.x / geo.size.width, y: value.location.y / geo.size.height)
+                        camera.focus(atViewPoint: point)
+                    })
+                if let fp = camera.focusPoint {
+                    Image(systemName: "plus").font(.title2.bold()).foregroundColor(.yellow)
+                        .position(x: fp.x * geo.size.width, y: fp.y * geo.size.height)
+                }
+            }
+        }
     }
 
     private var gridOverlay: some View {
@@ -561,6 +820,146 @@ struct EditorView: View {
             } completionHandler: { success, _ in
                 if success { DispatchQueue.main.async { saved = true } }
             }
+        }
+    }
+}
+
+
+struct ControlPanel: View {
+    @ObservedObject var camera: CameraManager
+    let openStyles: () -> Void
+    @State private var showExposure = false
+
+    var body: some View {
+        VStack(spacing: 22) {
+            Capsule().fill(Color.white.opacity(0.4)).frame(width: 44, height: 5).padding(.top, 10)
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 22) {
+                control("bolt.slash.fill", "FLASH", camera.flash.rawValue) {
+                    camera.flash = camera.flash == .off ? .on : (camera.flash == .on ? .auto : .off)
+                }
+                control("livephoto.slash", "LIVE", camera.livePhoto ? "On" : "Off") { camera.livePhoto.toggle() }
+                control("aspectratio", "ASPECT", camera.aspect.rawValue) {
+                    let all = AspectChoice.allCases
+                    let idx = all.firstIndex(of: camera.aspect) ?? 0
+                    camera.aspect = all[(idx + 1) % all.count]
+                }
+                control("timer", "TIMER", camera.timerSeconds == 0 ? "Off" : "\(camera.timerSeconds)s") {
+                    camera.timerSeconds = camera.timerSeconds == 0 ? 3 : (camera.timerSeconds == 3 ? 10 : 0)
+                }
+                control("plusminus", "EXPOSURE", String(format: "%.1f", camera.exposureBias)) { showExposure.toggle() }
+                control("circle.grid.3x3.fill", "STYLES", camera.style.rawValue) { openStyles() }
+                control("f.cursive", "DEPTH", camera.depthEnabled ? "On" : "Off") { camera.depthEnabled.toggle() }
+                control("moon.fill", "NIGHT MODE", camera.nightMode ? "Auto" : "Off") {
+                    camera.nightMode.toggle()
+                    camera.applyNightMode()
+                }
+                control("photo", "RESOLUTION", "JPEG \(camera.resolutionMP)") {
+                    camera.resolutionMP = camera.resolutionMP == 12 ? 24 : (camera.resolutionMP == 24 ? 48 : 12)
+                }
+            }
+            if showExposure {
+                HStack {
+                    Text("Exposure").font(.caption).foregroundColor(.white)
+                    Slider(value: Binding(get: { Double(camera.exposureBias) }, set: { camera.exposureBias = Float($0); camera.applyExposure() }), in: -2...2)
+                        .tint(.yellow)
+                }
+                .padding(.horizontal, 24)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private func control(_ icon: String, _ title: String, _ value: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                ZStack {
+                    Circle().fill(Color.white.opacity(0.12)).frame(width: 72, height: 72)
+                    Image(systemName: icon).font(.title3).foregroundColor(.white)
+                }
+                Text(title).font(.caption2.bold()).foregroundColor(.white)
+                Text(value).font(.caption2).foregroundColor(.yellow)
+            }
+        }
+    }
+}
+
+struct StylesView: View {
+    @ObservedObject var camera: CameraManager
+    @State private var customize = false
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                Button {
+                    customize = false
+                } label: {
+                    Image(systemName: "chevron.left").foregroundColor(.white)
+                        .padding(8).background(Color.white.opacity(0.12)).clipShape(Circle())
+                }
+                Spacer()
+                Text(camera.style.rawValue).font(.subheadline.bold()).foregroundColor(.white)
+                Spacer()
+                Color.clear.frame(width: 32, height: 32)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+
+            if customize {
+                VStack(spacing: 12) {
+                    HStack(spacing: 18) {
+                        Text("TONE \(Int(camera.tone))").font(.caption.bold()).foregroundColor(.white)
+                        Text("COLOR \(Int(camera.colorAmount))").font(.caption.bold()).foregroundColor(.white)
+                        Text("PALETTE \(Int(camera.palette))").font(.caption.bold()).foregroundColor(.white)
+                    }
+                    sliderRow("Tone", value: $camera.tone)
+                    sliderRow("Color", value: $camera.colorAmount)
+                    sliderRow("Palette", value: $camera.palette)
+                }
+                .padding(.horizontal, 24)
+            } else {
+                HStack(spacing: 12) {
+                    ForEach(PhotoStyle.allCases, id: \.self) { style in
+                        Button {
+                            camera.style = style
+                        } label: {
+                            VStack(spacing: 6) {
+                                RoundedRectangle(cornerRadius: 12)
+                                    .fill(swatch(style))
+                                    .frame(width: 58, height: 58)
+                                    .overlay {
+                                        if camera.style == style {
+                                            RoundedRectangle(cornerRadius: 12).stroke(Color.white, lineWidth: 2)
+                                        }
+                                    }
+                                Text(style.rawValue).font(.caption2.bold()).foregroundColor(.white)
+                            }
+                        }
+                    }
+                }
+                Button("CUSTOMIZE") { customize = true }
+                    .font(.caption.bold()).foregroundColor(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 8)
+                    .background(Color.white.opacity(0.15)).clipShape(Capsule())
+            }
+            Spacer()
+        }
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>) -> some View {
+        HStack {
+            Text(title).font(.caption).foregroundColor(.white).frame(width: 70, alignment: .leading)
+            Slider(value: value, in: 0...100).tint(.yellow)
+        }
+    }
+
+    private func swatch(_ style: PhotoStyle) -> LinearGradient {
+        switch style {
+        case .standard: return LinearGradient(colors: [.gray, .white], startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .amber: return LinearGradient(colors: [.orange, .brown], startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .cool: return LinearGradient(colors: [.blue, .teal], startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .vivid: return LinearGradient(colors: [.pink, .green], startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .mono: return LinearGradient(colors: [.black, .gray], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
     }
 }
